@@ -64,6 +64,10 @@ readers are **blocking `std::io`**, so each pane gets a dedicated OS thread
 (`pty.rs`) that pumps bytes into the async channel tagged with a pane id — the
 loop never blocks on a slow child.
 
+Input goes the other way through a **writer thread** per pane
+(`PtyProcess::write` only queues). A blocking write on the loop froze every
+pane the moment a program stopped reading its input.
+
 The PTY channel is **bounded** (`pty::PTY_QUEUE`) and the reader threads use
 `blocking_send`. That is deliberate back-pressure: with an unbounded channel a
 pane producing faster than the UI renders (a build log, `yes`) grows the queue
@@ -74,7 +78,12 @@ Frames are **rate-limited** to one per `server::MIN_FRAME_GAP`. Without a floor
 the loop ships a frame per 8 KB chunk, which no real terminal can draw, so frames
 queue and the screen tears. New connections complete their handshake in a
 **spawned task**, never inline: an inline read lets one stalled connection freeze
-the whole session for the timeout.
+the whole session for the timeout. For the same reason frames go to the client
+through a **writer task** (`server::Client`): the loop builds a frame only when
+the client's small queue has room, so a frozen client just gets fewer frames
+and another terminal can still attach. And `App::drain_pty` takes at most
+`DRAIN_BATCH` chunks per step — draining "until empty" never ends while a pane
+floods (`yes`), which used to lock out every key, Ctrl+C included.
 
 **Data flow for shell output:** PTY reader thread → `mpsc` channel → `App` →
 `Pane::feed` → `vte::Parser` → `Screen` (a cell grid) → `ui::blit_screen` copies
@@ -157,6 +166,13 @@ Shift+Enter) and `app_cursor` (DECCKM — arrows must be SS3 `ESC O A`, not
 `ESC [ A`). Modified cursor keys always use the `CSI 1 ; m X` form; dropping the
 modifier is why `Ctrl+Right` word-motion silently did nothing.
 
+**Cursor.** mmux shows the outer terminal's **real** cursor (via
+`Frame::set_cursor_position`), never a painted cell, so it keeps the user's
+shape, colour and blink. App DECSCUSR (`CSI Ps SP q`) is stored on `Screen`
+and replayed by `VirtualBackend::set_cursor_shape`; `0` = the user's default.
+The backend sends cursor state only on change, and frames are wrapped in a
+synchronized update (`?2026`) so the visible cursor never skids mid-paint.
+
 **Chrome (`ui.rs`).** One tab bar row on top; panes fill the rest with no
 borders (the focused pane is the one showing a cursor). There is no permanent
 status bar: the rename field and the scrollback indicator are drawn *over* the
@@ -196,7 +212,10 @@ Each `Screen` stores cells in one contiguous row-major `Vec<Cell>` (not
   (`pty::signal_session`). Job control puts every job in its own process group,
   so a group kill misses them — and any survivor holds the slave PTY open, which
   parks the reader thread on a read that never returns and leaks the fd, the
-  thread and the process.
+  thread and the process. The exception is a shell that exits on its own: a
+  per-pane waiter thread sees it (EOF never comes while a `cmd & disown` job
+  holds the PTY), the pane closes, and the jobs only get SIGHUP — a nohup job
+  survives.
 - The server binds its socket with `bind_socket`, which refuses to steal a live
   session. Unconditionally unlinking first loses a race two clients trigger by
   starting the same session at once, orphaning a server whose shells then become

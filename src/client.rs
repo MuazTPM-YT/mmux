@@ -130,6 +130,8 @@ async fn drive(mut session: String) -> Result<()> {
 
     let mut out = io::stdout();
     let mut overlay: Option<Overlay> = None;
+    // Why the last switcher action failed; shown until the next key.
+    let mut overlay_error: Option<String> = None;
 
     loop {
         tokio::select! {
@@ -138,6 +140,7 @@ async fn drive(mut session: String) -> Result<()> {
                     Some(Event::Key(key)) => {
                         if key.kind == KeyEventKind::Release { continue; }
                         if let Some(mut ov) = overlay.take() {
+                            overlay_error = None;
                             // The switcher probes every session socket and can
                             // block for up to a second waiting on a rename or
                             // shutdown. `block_in_place` lets tokio move the rest
@@ -164,29 +167,46 @@ async fn drive(mut session: String) -> Result<()> {
                                 }
                                 overlay::Nav::Switch(target) => {
                                     if target != session {
-                                        let _ = write_msg(&mut conn.writer, &ClientMsg::Detach).await;
-                                        conn = connect_session(&target, cols, rows).await?;
-                                        session = target;
+                                        // Connect first: if the target can't be
+                                        // reached, stay on this session instead
+                                        // of dropping out of mmux.
+                                        match connect_session(&target, cols, rows).await {
+                                            Ok(new) => {
+                                                let _ = write_msg(&mut conn.writer, &ClientMsg::Detach).await;
+                                                conn = new;
+                                                session = target;
+                                            }
+                                            Err(e) => {
+                                                overlay_error = Some(format!("can't open '{target}': {e}"));
+                                                overlay = Some(ov);
+                                            }
+                                        }
                                     } else if write_msg(&mut conn.writer, &ClientMsg::Redraw).await.is_err() {
                                         break;
                                     }
                                 }
                             }
                             if let Some(ov) = &overlay {
-                                term.draw(|f| overlay::render(f, ov, &session))?;
+                                term.draw(|f| overlay::render(f, ov, &session, overlay_error.as_deref()))?;
                             }
                         } else if is_detach(&key) {
                             let _ = write_msg(&mut conn.writer, &ClientMsg::Detach).await;
                             break;
                         } else if is_chord(&key, '.') {
                             let ov = Overlay::list(&session);
+                            // The overlay is mmux's own input: the user's cursor
+                            // shape, not whatever the pane's app picked.
+                            out.write_all(b"\x1b[0 q")?;
                             term.clear()?;
-                            term.draw(|f| overlay::render(f, &ov, &session))?;
+                            term.draw(|f| overlay::render(f, &ov, &session, None))?;
                             overlay = Some(ov);
                         } else if is_chord(&key, '/') {
                             let ov = Overlay::search(&session);
+                            // The overlay is mmux's own input: the user's cursor
+                            // shape, not whatever the pane's app picked.
+                            out.write_all(b"\x1b[0 q")?;
                             term.clear()?;
-                            term.draw(|f| overlay::render(f, &ov, &session))?;
+                            term.draw(|f| overlay::render(f, &ov, &session, None))?;
                             overlay = Some(ov);
                         } else if write_msg(&mut conn.writer, &ClientMsg::Key(WireKey::from_event(key)))
                             .await
@@ -202,7 +222,7 @@ async fn drive(mut session: String) -> Result<()> {
                         }
                         if let Some(ov) = &overlay {
                             term.clear()?;
-                            term.draw(|f| overlay::render(f, ov, &session))?;
+                            term.draw(|f| overlay::render(f, ov, &session, overlay_error.as_deref()))?;
                         }
                     }
                     // The switcher owns the screen while it is up, so mouse
@@ -293,7 +313,9 @@ fn setup_terminal() -> Result<()> {
 
 fn restore_terminal() -> Result<()> {
     let mut stdout = io::stdout();
-    let _ = write!(stdout, "\x1b[?25h");
+    // Hand the cursor back as the user configured it: an app inside mmux (vim
+    // in insert mode) may have left the shape set to a bar.
+    let _ = write!(stdout, "\x1b[0 q\x1b[?25h");
     let _ = execute!(stdout, PopKeyboardEnhancementFlags);
     let _ = execute!(stdout, DisableMouseCapture);
     let _ = execute!(stdout, DisableBracketedPaste);

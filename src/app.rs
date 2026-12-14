@@ -15,6 +15,10 @@ use crate::state::Manager;
 /// Longest Space name the rename field accepts, so a stuck key can't grow the
 /// buffer without bound.
 const MAX_SPACE_NAME: usize = 64;
+/// Most PTY chunks (8 KB each) applied per loop step. A pane printing without
+/// pause refills the queue as fast as it drains, so "until empty" can mean
+/// forever; capping it lets the loop draw and read keys (Ctrl+C) in between.
+const DRAIN_BATCH: usize = 32;
 /// Lines the wheel moves per notch, matching what terminals normally do.
 const SCROLL_LINES: isize = 3;
 
@@ -68,10 +72,11 @@ impl App {
         self.rx.recv().await
     }
 
-    /// Apply one PTY event and drain any others already queued.
+    /// Apply one PTY event and up to a batch of others already queued.
     pub(crate) fn drain_pty(&mut self, first: PtyEvent) {
         self.handle_pty_event(first);
-        while let Ok(ev) = self.rx.try_recv() {
+        for _ in 1..DRAIN_BATCH {
+            let Ok(ev) = self.rx.try_recv() else { break };
             self.handle_pty_event(ev);
         }
     }
@@ -362,5 +367,27 @@ impl App {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pty::PTY_QUEUE;
+
+    /// A pane that prints without pause (`yes`) refills the queue as fast as
+    /// it drains. Draining until empty then never ends, and the server stops
+    /// drawing and reading keys — Ctrl+C included. One step must stop early.
+    #[test]
+    fn draining_pty_output_is_bounded() {
+        let (tx, rx) = tokio::sync::mpsc::channel(PTY_QUEUE);
+        let mgr = Manager::new(tx.clone(), &[]).unwrap();
+        let mut app = App::new(mgr, rx);
+        // Output for a pane that doesn't exist is parsed nowhere, so this
+        // measures only how much one drain takes off the queue.
+        let chunk = || PtyEvent::Data { id: 9999, bytes: b"y\n".to_vec() };
+        while tx.try_send(chunk()).is_ok() {}
+        app.drain_pty(chunk());
+        assert!(app.rx.try_recv().is_ok(), "one drain emptied a full queue");
     }
 }

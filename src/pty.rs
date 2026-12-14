@@ -6,6 +6,7 @@
 //! This keeps the single async loop from ever blocking on a slow child.
 
 use std::io::{Read, Write};
+use std::sync::mpsc;
 use std::thread;
 
 use anyhow::Result;
@@ -33,7 +34,9 @@ pub enum PtyEvent {
 
 /// The writable/controllable side of a spawned pane, owned by [`crate::state::Pane`].
 pub struct PtyProcess {
-    writer: Box<dyn Write + Send>,
+    /// Input for the pane's writer thread. Writing to the PTY directly would
+    /// block the server's only loop whenever the program stops reading.
+    input: mpsc::Sender<Vec<u8>>,
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     /// The child's pid, which is also its process-group id (`portable-pty` makes
@@ -67,7 +70,19 @@ impl PtyProcess {
         drop(pair.slave);
 
         let mut reader = pair.master.try_clone_reader()?;
-        let writer = pair.master.take_writer()?;
+        let mut writer = pair.master.take_writer()?;
+
+        // ponytail: unbounded queue, but it only grows by what the user types
+        // or pastes (pastes are capped at protocol::MAX_FRAME) while the
+        // program isn't reading. Ends when `input` drops or the PTY closes.
+        let (input, queued) = mpsc::channel::<Vec<u8>>();
+        thread::spawn(move || {
+            for data in queued {
+                if writer.write_all(&data).and_then(|_| writer.flush()).is_err() {
+                    break;
+                }
+            }
+        });
 
         thread::spawn(move || {
             let mut buf = [0u8; 8192];
@@ -95,17 +110,16 @@ impl PtyProcess {
         });
 
         Ok(PtyProcess {
-            writer,
+            input,
             master: pair.master,
             child,
             pid,
         })
     }
 
-    /// Forward raw input bytes to the shell.
+    /// Queue raw input bytes for the shell. Never blocks.
     pub fn write(&mut self, data: &[u8]) {
-        let _ = self.writer.write_all(data);
-        let _ = self.writer.flush();
+        let _ = self.input.send(data.to_vec());
     }
 
     /// Inform the child of a new pane size (triggers SIGWINCH).
@@ -198,9 +212,32 @@ impl Drop for PtyProcess {
     /// PTY, file descriptor, reader thread, or child process is ever leaked.
     ///
     /// Order matters: the group dies first, which closes the last slave fd, so
-    /// dropping `writer`/`master` afterwards lets the reader thread see EOF and
-    /// exit instead of blocking on a read that never returns.
+    /// dropping `input`/`master` afterwards lets the reader and writer threads
+    /// see EOF / an error and exit instead of blocking forever.
     fn drop(&mut self) {
         self.kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// The server calls `write` on its only event loop. If the pane's program
+    /// isn't reading (here: `sleep`), the kernel's input buffer fills and a
+    /// blocking write would freeze every pane in the session — Ctrl+C included.
+    #[test]
+    fn write_never_blocks_the_caller() {
+        let (tx, _rx) = tokio::sync::mpsc::channel(PTY_QUEUE);
+        let mut p = PtyProcess::spawn(1, 80, 24, tx).unwrap();
+        p.write(b"sleep 30\r");
+        let start = Instant::now();
+        p.write(&vec![b'a'; 1 << 20]);
+        assert!(start.elapsed() < Duration::from_secs(2), "write blocked");
+
+        let start = Instant::now();
+        drop(p);
+        assert!(start.elapsed() < Duration::from_secs(2), "drop blocked");
     }
 }

@@ -178,6 +178,9 @@ pub struct Screen {
     /// hide it while repainting; drawing it anyway leaves a block skidding around
     /// the pane.
     pub cursor_visible: bool,
+    /// DECSCUSR (`CSI Ps SP q`) shape the app asked for, passed on to the real
+    /// terminal. `0` means "the terminal's own configured cursor".
+    pub cursor_shape: u8,
     /// DECCKM (`?1`): application cursor-key mode. When set, arrows must be sent
     /// as SS3 (`ESC O A`) rather than CSI (`ESC [ A`) — see `keys::encode_key`.
     pub app_cursor_keys: bool,
@@ -240,6 +243,7 @@ impl Screen {
             responses: Vec::new(),
             bracketed_paste: false,
             cursor_visible: true,
+            cursor_shape: 0,
             app_cursor_keys: false,
             kitty_keyboard: 0,
             kitty_stack: Vec::new(),
@@ -1312,6 +1316,16 @@ impl Perform for Screen {
             return;
         }
 
+        // DECSCUSR `CSI Ps SP q` — cursor shape (vim's bar in insert mode).
+        // Remembered per pane and replayed to the real terminal when drawn.
+        if intermediates == [b' '] && action == 'q' {
+            let shape = raw_arg(params, 0, 0);
+            if shape <= 6 {
+                self.cursor_shape = shape as u8;
+            }
+            return;
+        }
+
         // Any other CSI carrying an intermediate / private marker — e.g.
         // modifyOtherKeys `ESC[>4;2m`, Kitty keyboard `ESC[>1u`, DECRQM
         // `ESC[?1$p` — is NOT a standard SGR/cursor op. Ignoring it is essential:
@@ -1680,6 +1694,24 @@ mod tests {
         // cursor must NOT jump back to the saved position.
         let s = render(20, 5, b"\x1b[s\x1b[3;5H\x1b[>1u");
         assert_eq!((s.cx, s.cy), (4, 2));
+    }
+
+    #[test]
+    fn tracks_cursor_shape() {
+        // Default is 0: "use the outer terminal's own cursor".
+        assert_eq!(render(20, 5, b"").cursor_shape, 0);
+        // vim insert mode: steady bar.
+        let s = render(20, 5, b"\x1b[6 q");
+        assert_eq!(s.cursor_shape, 6);
+        // `CSI SP q` with no param resets to the default.
+        let s = render(20, 5, b"\x1b[6 q\x1b[ q");
+        assert_eq!(s.cursor_shape, 0);
+        // Out-of-range shapes are ignored, and the sequence prints nothing.
+        let s = render(20, 5, b"\x1b[4 q\x1b[99 q");
+        assert_eq!(s.cursor_shape, 4);
+        assert_eq!(row_text(&s, 0).trim(), "");
+        // RIS forgets it.
+        assert_eq!(render(20, 5, b"\x1b[4 q\x1bc").cursor_shape, 0);
     }
 
     #[test]

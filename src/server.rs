@@ -170,6 +170,7 @@ pub async fn run(mut name: String) -> Result<()> {
             let due = last_render.map(|t| t + MIN_FRAME_GAP);
             if due.is_none_or(|d| Instant::now() >= d) {
                 if let Some(c) = &mut client {
+                    terminal.backend_mut().set_cursor_shape(app.cursor_shape());
                     let _ = terminal.draw(|f| ui::draw(f, &mut app.mgr, &app.mode, &name));
                     // Panes only learn their size from a render, so a layout
                     // change means the frame we just built used the previous
@@ -180,7 +181,9 @@ pub async fn run(mut name: String) -> Result<()> {
                     }
                     let bytes = terminal.backend_mut().take_output();
                     if !bytes.is_empty()
-                        && write_msg(&mut c.writer, &ServerMsg::Frame(bytes)).await.is_err()
+                        && write_msg(&mut c.writer, &ServerMsg::Frame(synchronized(bytes)))
+                            .await
+                            .is_err()
                     {
                         client = None;
                     }
@@ -284,6 +287,19 @@ pub async fn run(mut name: String) -> Result<()> {
     }
     session::purge(&name);
     Ok(())
+}
+
+/// Wrap a frame in a synchronized update (DECSET 2026), so the terminal shows
+/// it all at once: no half-drawn screen, no cursor skidding across the cells
+/// being painted. Terminals without 2026 ignore the two sequences.
+fn synchronized(frame: Vec<u8>) -> Vec<u8> {
+    const BEGIN: &[u8] = b"\x1b[?2026h";
+    const END: &[u8] = b"\x1b[?2026l";
+    let mut out = Vec::with_capacity(BEGIN.len() + frame.len() + END.len());
+    out.extend_from_slice(BEGIN);
+    out.extend_from_slice(&frame);
+    out.extend_from_slice(END);
+    out
 }
 
 /// Point the virtual backend at the client's terminal size and force a full

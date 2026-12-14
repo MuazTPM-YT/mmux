@@ -51,6 +51,18 @@ impl App {
         self.mgr.is_empty()
     }
 
+    /// The cursor shape to show: the focused app's DECSCUSR, or the user's
+    /// own (`0`) while typing into mmux's rename field.
+    pub(crate) fn cursor_shape(&self) -> u8 {
+        if matches!(self.mode, Mode::Rename(_)) {
+            return 0;
+        }
+        self.mgr
+            .focused_id()
+            .and_then(|id| self.mgr.panes.get(&id))
+            .map_or(0, |p| p.screen.cursor_shape)
+    }
+
     /// Await the next PTY event (used as a `select!` branch by the server).
     pub(crate) async fn recv_pty(&mut self) -> Option<PtyEvent> {
         self.rx.recv().await

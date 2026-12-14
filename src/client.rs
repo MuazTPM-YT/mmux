@@ -293,7 +293,9 @@ fn setup_terminal() -> Result<()> {
 
 fn restore_terminal() -> Result<()> {
     let mut stdout = io::stdout();
-    let _ = write!(stdout, "\x1b[?25h");
+    // Hand the cursor back as the user configured it: an app inside mmux (vim
+    // in insert mode) may have left the shape set to a bar.
+    let _ = write!(stdout, "\x1b[0 q\x1b[?25h");
     let _ = execute!(stdout, PopKeyboardEnhancementFlags);
     let _ = execute!(stdout, DisableMouseCapture);
     let _ = execute!(stdout, DisableBracketedPaste);

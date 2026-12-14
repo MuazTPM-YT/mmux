@@ -64,6 +64,10 @@ readers are **blocking `std::io`**, so each pane gets a dedicated OS thread
 (`pty.rs`) that pumps bytes into the async channel tagged with a pane id — the
 loop never blocks on a slow child.
 
+Input goes the other way through a **writer thread** per pane
+(`PtyProcess::write` only queues). A blocking write on the loop froze every
+pane the moment a program stopped reading its input.
+
 The PTY channel is **bounded** (`pty::PTY_QUEUE`) and the reader threads use
 `blocking_send`. That is deliberate back-pressure: with an unbounded channel a
 pane producing faster than the UI renders (a build log, `yes`) grows the queue
@@ -156,6 +160,13 @@ when it produces a shifted glyph (`Alt+Shift+1` arrives as `Alt+!`).
 Shift+Enter) and `app_cursor` (DECCKM — arrows must be SS3 `ESC O A`, not
 `ESC [ A`). Modified cursor keys always use the `CSI 1 ; m X` form; dropping the
 modifier is why `Ctrl+Right` word-motion silently did nothing.
+
+**Cursor.** mmux shows the outer terminal's **real** cursor (via
+`Frame::set_cursor_position`), never a painted cell, so it keeps the user's
+shape, colour and blink. App DECSCUSR (`CSI Ps SP q`) is stored on `Screen`
+and replayed by `VirtualBackend::set_cursor_shape`; `0` = the user's default.
+The backend sends cursor state only on change, and frames are wrapped in a
+synchronized update (`?2026`) so the visible cursor never skids mid-paint.
 
 **Chrome (`ui.rs`).** One tab bar row on top; panes fill the rest with no
 borders (the focused pane is the one showing a cursor). There is no permanent

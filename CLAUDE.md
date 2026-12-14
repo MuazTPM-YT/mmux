@@ -207,7 +207,10 @@ Each `Screen` stores cells in one contiguous row-major `Vec<Cell>` (not
   (`pty::signal_session`). Job control puts every job in its own process group,
   so a group kill misses them — and any survivor holds the slave PTY open, which
   parks the reader thread on a read that never returns and leaks the fd, the
-  thread and the process.
+  thread and the process. The exception is a shell that exits on its own: a
+  per-pane waiter thread sees it (EOF never comes while a `cmd & disown` job
+  holds the PTY), the pane closes, and the jobs only get SIGHUP — a nohup job
+  survives.
 - The server binds its socket with `bind_socket`, which refuses to steal a live
   session. Unconditionally unlinking first loses a race two clients trigger by
   starting the same session at once, orphaning a server whose shells then become

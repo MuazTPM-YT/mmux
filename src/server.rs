@@ -9,8 +9,9 @@ use anyhow::Result;
 use ratatui::Terminal;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::mpsc::{channel, Sender};
-use tokio::time::{sleep_until, Instant};
+use tokio::sync::mpsc::{channel, OwnedPermit, Sender};
+use tokio::task::JoinHandle;
+use tokio::time::{sleep_until, timeout, Instant};
 
 use crate::app::App;
 use crate::backend::VirtualBackend;
@@ -31,9 +32,69 @@ const MIN_FRAME_GAP: Duration = Duration::from_millis(8);
 /// How long a fresh connection has to identify itself before we drop it.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// How long a departing server waits to deliver `Bye` to its client.
+const BYE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// The attached client. Its frames go out through a writer task, so a client
+/// that stops reading (a frozen terminal, a stopped process) can never stall
+/// the loop: shells keep running, and another terminal can still attach.
 struct Client {
     reader: OwnedReadHalf,
-    writer: OwnedWriteHalf,
+    /// At most a couple of frames queue up; the loop builds the next frame
+    /// only once there is room, so a slow client just gets fewer frames.
+    frames: Sender<ServerMsg>,
+    writer: AbortOnDrop,
+}
+
+/// Stops the writer task when its client is replaced or dropped. Otherwise a
+/// task stuck writing to a frozen client would outlive it, holding the socket.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl Client {
+    fn new(reader: OwnedReadHalf, mut writer: OwnedWriteHalf) -> Self {
+        let (frames, mut queued) = channel::<ServerMsg>(2);
+        let task = tokio::spawn(async move {
+            while let Some(msg) = queued.recv().await {
+                if write_msg(&mut writer, &msg).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Client {
+            reader,
+            frames,
+            writer: AbortOnDrop(task),
+        }
+    }
+
+    /// Say goodbye, but never wait on a client that isn't reading.
+    async fn bye(self) {
+        let Client {
+            frames, mut writer, ..
+        } = self;
+        let _ = timeout(BYE_TIMEOUT, async move {
+            if frames.send(ServerMsg::Bye).await.is_ok() {
+                drop(frames); // lets the task finish once `Bye` is written
+                let _ = (&mut writer.0).await;
+            }
+        })
+        .await;
+    }
+}
+
+/// Room for one frame on the client's queue, or never if no frame is wanted.
+/// `None` means the writer task is gone, i.e. the client disconnected.
+async fn frame_slot(frames: Option<Sender<ServerMsg>>) -> Option<OwnedPermit<ServerMsg>> {
+    match frames {
+        Some(tx) => tx.reserve_owned().await.ok(),
+        None => std::future::pending().await,
+    }
 }
 
 /// A connection that has completed its handshake, handed to the main loop.
@@ -163,35 +224,19 @@ pub async fn run(mut name: String) -> Result<()> {
             break; // last shell closed (or Shutdown) — destroy the session
         }
 
-        // Render, but never more often than MIN_FRAME_GAP; if a frame is due
-        // later, `frame_due` becomes an extra wake-up source below.
+        // Render, but never more often than MIN_FRAME_GAP and only when the
+        // client's queue has room. If a frame is due later, `frame_due` wakes
+        // the loop; once it is due, `slot` waits for room on the queue.
         let mut frame_due = None;
-        if dirty && client.is_some() {
-            let due = last_render.map(|t| t + MIN_FRAME_GAP);
-            if due.is_none_or(|d| Instant::now() >= d) {
-                if let Some(c) = &mut client {
-                    terminal.backend_mut().set_cursor_shape(app.cursor_shape());
-                    let _ = terminal.draw(|f| ui::draw(f, &mut app.mgr, &app.mode, &name));
-                    // Panes only learn their size from a render, so a layout
-                    // change means the frame we just built used the previous
-                    // grid shape. Draw again so the client never sees the
-                    // mis-shaped one; the two diffs concatenate cleanly.
-                    if app.sync_sizes() {
-                        let _ = terminal.draw(|f| ui::draw(f, &mut app.mgr, &app.mode, &name));
-                    }
-                    let bytes = terminal.backend_mut().take_output();
-                    if !bytes.is_empty()
-                        && write_msg(&mut c.writer, &ServerMsg::Frame(synchronized(bytes)))
-                            .await
-                            .is_err()
-                    {
-                        client = None;
-                    }
-                    last_render = Some(Instant::now());
-                    dirty = false;
+        let mut slot = None;
+        if dirty {
+            if let Some(c) = &client {
+                let due = last_render.map(|t| t + MIN_FRAME_GAP);
+                if due.is_none_or(|d| Instant::now() >= d) {
+                    slot = Some(c.frames.clone());
+                } else {
+                    frame_due = due;
                 }
-            } else {
-                frame_due = due;
             }
         }
 
@@ -206,6 +251,28 @@ pub async fn run(mut name: String) -> Result<()> {
             // Wake up when a coalesced frame comes due.
             _ = wait_until(frame_due) => {}
 
+            permit = frame_slot(slot) => match permit {
+                // The writer task is gone: the client disconnected.
+                None => client = None,
+                Some(permit) => {
+                    terminal.backend_mut().set_cursor_shape(app.cursor_shape());
+                    let _ = terminal.draw(|f| ui::draw(f, &mut app.mgr, &app.mode, &name));
+                    // Panes only learn their size from a render, so a layout
+                    // change means the frame we just built used the previous
+                    // grid shape. Draw again so the client never sees the
+                    // mis-shaped one; the two diffs concatenate cleanly.
+                    if app.sync_sizes() {
+                        let _ = terminal.draw(|f| ui::draw(f, &mut app.mgr, &app.mode, &name));
+                    }
+                    let bytes = terminal.backend_mut().take_output();
+                    if !bytes.is_empty() {
+                        permit.send(ServerMsg::Frame(synchronized(bytes)));
+                    }
+                    last_render = Some(Instant::now());
+                    dirty = false;
+                }
+            },
+
             conn = listener.accept() => {
                 if let Ok((stream, _)) = conn {
                     spawn_handshake(stream, conn_tx.clone());
@@ -214,7 +281,7 @@ pub async fn run(mut name: String) -> Result<()> {
             incoming = conn_rx.recv() => {
                 match incoming {
                     Some(Incoming::Attach { cols, rows, reader, writer }) => {
-                        client = Some(Client { reader, writer });
+                        client = Some(Client::new(reader, writer));
                         resize_terminal(&mut terminal, cols, rows);
                         dirty = true;
                     }
@@ -282,8 +349,8 @@ pub async fn run(mut name: String) -> Result<()> {
 
     // Session destroyed: tell the client, then remove socket + record. Dropping
     // `app` kills and reaps every shell (see `PtyProcess::drop`).
-    if let Some(c) = &mut client {
-        let _ = write_msg(&mut c.writer, &ServerMsg::Bye).await;
+    if let Some(c) = client.take() {
+        c.bye().await;
     }
     session::purge(&name);
     Ok(())
@@ -308,4 +375,42 @@ fn resize_terminal(terminal: &mut Terminal<VirtualBackend>, cols: u16, rows: u16
     terminal.backend_mut().set_size(cols, rows);
     let _ = terminal.resize(ratatui::layout::Rect::new(0, 0, cols.max(1), rows.max(1)));
     let _ = terminal.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A client that never reads (frozen terminal, stopped process) must not
+    /// hold the server up: once its socket and queue are full the loop simply
+    /// gets no room for a frame, and saying goodbye gives up after a timeout.
+    #[tokio::test]
+    async fn a_frozen_client_never_blocks_the_server() {
+        let (ours, _frozen) = UnixStream::pair().unwrap();
+        let (r, w) = ours.into_split();
+        let c = Client::new(r, w);
+
+        let mut full = false;
+        for _ in 0..10_000 {
+            let slot = frame_slot(Some(c.frames.clone()));
+            match timeout(Duration::from_millis(200), slot).await {
+                Ok(Some(p)) => {
+                    p.send(ServerMsg::Frame(vec![b'x'; 64 * 1024]));
+                }
+                Ok(None) => panic!("writer task died"),
+                Err(_) => {
+                    full = true;
+                    break;
+                }
+            }
+        }
+        assert!(full, "the frozen peer never filled up");
+
+        let start = std::time::Instant::now();
+        c.bye().await;
+        assert!(
+            start.elapsed() < BYE_TIMEOUT * 2,
+            "bye waited on a frozen client"
+        );
+    }
 }

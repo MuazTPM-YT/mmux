@@ -78,7 +78,12 @@ Frames are **rate-limited** to one per `server::MIN_FRAME_GAP`. Without a floor
 the loop ships a frame per 8 KB chunk, which no real terminal can draw, so frames
 queue and the screen tears. New connections complete their handshake in a
 **spawned task**, never inline: an inline read lets one stalled connection freeze
-the whole session for the timeout.
+the whole session for the timeout. For the same reason frames go to the client
+through a **writer task** (`server::Client`): the loop builds a frame only when
+the client's small queue has room, so a frozen client just gets fewer frames
+and another terminal can still attach. And `App::drain_pty` takes at most
+`DRAIN_BATCH` chunks per step — draining "until empty" never ends while a pane
+floods (`yes`), which used to lock out every key, Ctrl+C included.
 
 **Data flow for shell output:** PTY reader thread → `mpsc` channel → `App` →
 `Pane::feed` → `vte::Parser` → `Screen` (a cell grid) → `ui::blit_screen` copies

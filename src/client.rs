@@ -194,11 +194,17 @@ async fn drive(mut session: String) -> Result<()> {
                             break;
                         } else if is_chord(&key, '.') {
                             let ov = Overlay::list(&session);
+                            // The overlay is mmux's own input: the user's cursor
+                            // shape, not whatever the pane's app picked.
+                            out.write_all(b"\x1b[0 q")?;
                             term.clear()?;
                             term.draw(|f| overlay::render(f, &ov, &session, None))?;
                             overlay = Some(ov);
                         } else if is_chord(&key, '/') {
                             let ov = Overlay::search(&session);
+                            // The overlay is mmux's own input: the user's cursor
+                            // shape, not whatever the pane's app picked.
+                            out.write_all(b"\x1b[0 q")?;
                             term.clear()?;
                             term.draw(|f| overlay::render(f, &ov, &session, None))?;
                             overlay = Some(ov);

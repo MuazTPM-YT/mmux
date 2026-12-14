@@ -10,15 +10,15 @@
 use std::time::Duration;
 
 use crossterm::event::{KeyCode, KeyEvent};
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 
 use crate::protocol::{self, ClientMsg};
 use crate::session::{self, SessionInfo};
-use crate::ui::centered;
+use crate::ui::{centered, popup_block, truncate, ACCENT, MUTED};
 
 /// What the switcher wants the client to do after a keystroke.
 pub enum Nav {
@@ -241,9 +241,6 @@ fn filter(query: &str) -> Vec<SessionInfo> {
 
 // ---- rendering ------------------------------------------------------------
 
-const ACCENT: Color = Color::Cyan;
-const FIELD_BG: Color = Color::Rgb(38, 40, 52);
-
 /// Draw the overlay. `error`, when set, replaces the hint line.
 pub fn render(f: &mut Frame, ov: &Overlay, current: &str, error: Option<&str>) {
     match ov {
@@ -261,50 +258,64 @@ fn scroll_to(focus: usize, height: u16) -> u16 {
     (focus + 1).saturating_sub(height as usize).min(u16::MAX as usize) as u16
 }
 
-fn error_line(msg: &str) -> Line<'static> {
-    Line::styled(format!(" {msg}"), Style::default().fg(Color::Red))
+fn hint_line(error: Option<&str>, hint: &'static str) -> Line<'static> {
+    match error {
+        Some(msg) => Line::styled(msg.to_string(), Style::new().fg(Color::Red)),
+        None => Line::styled(hint, MUTED),
+    }
 }
 
-fn glyph_of(active: bool) -> (&'static str, Color) {
+/// Popup size shared by both overlays: wide enough for the hint line, tall
+/// enough for `rows` lines of content plus borders, spacer and hint, never
+/// bigger than most of the screen.
+fn popup_area(full: Rect, rows: usize) -> Rect {
+    let w = (full.width / 3 * 2).clamp(72.min(full.width), 96);
+    let h = u16::try_from(rows).unwrap_or(u16::MAX).saturating_add(4);
+    centered(full, w, h.clamp(6, (full.height / 5 * 4).max(6)))
+}
+
+fn glyph_of(active: bool) -> Span<'static> {
     if active {
-        ("●", Color::Green)
+        Span::styled("●", Style::new().fg(Color::Green))
     } else {
-        ("○", Color::DarkGray)
+        Span::styled("○", MUTED)
     }
 }
 
-fn session_line(e: &SessionInfo, selected: bool, is_current: bool) -> Line<'static> {
-    let (glyph, gcol) = glyph_of(e.active);
-    let mut label = e.name.clone();
-    if e.active {
-        label.push_str(" (active)");
-    }
-    if is_current {
-        label.push_str("  — current");
-    }
+/// Widest name in the list, so the spaces column lines up. Capped so one
+/// long name can't push everything else off the popup.
+fn name_width(entries: &[SessionInfo]) -> usize {
+    entries.iter().map(|e| e.name.len()).max().unwrap_or(0).min(24)
+}
+
+fn session_line(e: &SessionInfo, selected: bool, is_current: bool, nw: usize) -> Line<'static> {
+    let name = format!(" {:<nw$} ", truncate(&e.name, nw));
     let name_style = if selected {
-        Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
+        Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
     } else if is_current {
-        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+        Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::White)
+        Style::new()
     };
-    Line::from(vec![
-        Span::styled(if selected { " ▸ " } else { "   " }, Style::default().fg(ACCENT)),
-        Span::styled(format!("{glyph} "), Style::default().fg(gcol)),
-        Span::styled(label, name_style),
-    ])
+    let mut spans = vec![
+        Span::styled(if selected { "▸ " } else { "  " }, Style::new().fg(ACCENT)),
+        glyph_of(e.active),
+        Span::styled(name, name_style),
+        Span::styled(format!("  {}", truncate(&e.spaces.join(" · "), 40)), MUTED),
+    ];
+    if is_current {
+        spans.push(Span::styled("  current", Style::new().fg(ACCENT)));
+    }
+    Line::from(spans)
 }
 
-/// An inline input row (used for both rename and new).
-fn edit_line(glyph: &str, gcol: Color, input: &str) -> Line<'static> {
-    let field = Style::default().fg(Color::White).bg(FIELD_BG);
+/// An inline input row (rename or new). The real cursor goes at its end,
+/// which is `Line::width`.
+fn edit_line(glyph: Span<'static>, input: &str) -> Line<'static> {
     Line::from(vec![
-        Span::styled(" ▸ ", Style::default().fg(ACCENT)),
-        Span::styled(format!("{glyph} "), Style::default().fg(gcol)),
-        Span::styled(format!(" {input}"), field.add_modifier(Modifier::BOLD)),
-        Span::styled(" ", Style::default().fg(FIELD_BG).bg(Color::White)), // block cursor
-        Span::styled("   ", Style::default().bg(FIELD_BG)),                // trailing pad
+        Span::styled("▸ ", Style::new().fg(ACCENT)),
+        glyph,
+        Span::styled(format!(" {input}"), Style::new().add_modifier(Modifier::BOLD)),
     ])
 }
 
@@ -316,69 +327,56 @@ fn render_list(
     editing: &Option<Edit>,
     error: Option<&str>,
 ) {
-    let full = f.area();
-    let w = (full.width * 2 / 3).clamp(56, full.width.saturating_sub(4).max(56));
-    let extra = if matches!(editing, Some(e) if e.target.is_none()) { 1 } else { 0 };
-    let h = ((entries.len() as u16) + extra + 6)
-        .max(16)
-        .min((full.height * 4 / 5).max(16));
-    let area = centered(full, w, h);
-    f.render_widget(Clear, area);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(ACCENT))
-        .title(Span::styled(
-            " Sessions ",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    let rows = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(inner);
-
-    // Which row (if any) is being renamed in place.
+    let creating = matches!(editing, Some(e) if e.target.is_none());
     let renaming = matches!(editing, Some(e) if e.target.is_some());
+    let input = editing.as_ref().map_or("", |e| e.input.as_str());
+    let nw = name_width(entries);
 
-    let mut lines: Vec<Line> = vec![Line::raw("")];
-    if entries.is_empty() && extra == 0 {
-        lines.push(Line::styled(
-            "   no sessions yet — press N",
-            Style::default().fg(Color::DarkGray),
-        ));
+    let mut lines: Vec<Line> = Vec::new();
+    if entries.is_empty() && !creating {
+        lines.push(Line::styled("  no sessions yet — press N", MUTED));
     }
     for (i, e) in entries.iter().enumerate() {
         if renaming && i == sel {
-            let (glyph, gcol) = glyph_of(e.active);
-            let input = editing.as_ref().map(|x| x.input.as_str()).unwrap_or("");
-            lines.push(edit_line(glyph, gcol, input));
+            lines.push(edit_line(glyph_of(e.active), input));
         } else {
-            lines.push(session_line(e, editing.is_none() && i == sel, e.name == current));
+            lines.push(session_line(e, editing.is_none() && i == sel, e.name == current, nw));
         }
     }
-    // The "new session" input appears as its own row.
-    if let Some(e) = editing {
-        if e.target.is_none() {
-            lines.push(edit_line("+", ACCENT, &e.input));
-        }
+    if creating {
+        lines.push(edit_line(Span::styled("+", Style::new().fg(ACCENT)), input));
     }
-    // Line 0 is a spacer; the new-session row comes after every entry.
-    let focus = if extra == 1 { entries.len() + 1 } else { sel + 1 };
-    let top = scroll_to(focus, rows[0].height);
-    f.render_widget(Paragraph::new(lines).scroll((top, 0)), rows[0]);
 
-    if let Some(msg) = error {
-        f.render_widget(Paragraph::new(error_line(msg)), rows[1]);
-        return;
+    let area = popup_area(f.area(), lines.len());
+    f.render_widget(Clear, area);
+    let block = popup_block(" sessions ");
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let [list, _, hint] = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+
+    // The new-session row comes after every entry.
+    let focus = if creating { entries.len() } else { sel };
+    let top = scroll_to(focus, list.height);
+    let cursor_x = editing.is_some().then(|| lines.get(focus).map_or(0, Line::width));
+    f.render_widget(Paragraph::new(lines).scroll((top, 0)), list);
+    if let Some(x) = cursor_x {
+        let y = focus.saturating_sub(top as usize) as u16;
+        if y < list.height && (x as u16) < list.width {
+            f.set_cursor_position(Position::new(list.x + x as u16, list.y + y));
+        }
     }
-    let hint = if editing.is_some() {
-        " type a name · Enter save · Esc cancel"
+
+    let keys = if editing.is_some() {
+        "type a name · Enter save · Esc cancel"
     } else {
-        " w/s move · Enter open · D delete · R rename · N new · Esc close"
+        "↑↓/ws move · Enter open · N new · R rename · D delete · Esc close"
     };
-    f.render_widget(
-        Paragraph::new(Line::styled(hint, Style::default().fg(Color::DarkGray))),
-        rows[1],
-    );
+    f.render_widget(Paragraph::new(hint_line(error, keys)), hint);
 }
 
 fn render_search(
@@ -389,41 +387,52 @@ fn render_search(
     current: &str,
     error: Option<&str>,
 ) {
-    let area = f.area();
-    f.render_widget(Clear, area);
-    let rows = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(area);
-
-    let mut lines: Vec<Line> = Vec::new();
-    for (i, e) in results.iter().enumerate() {
-        lines.push(session_line(e, i == sel, e.name == current));
-    }
+    let nw = name_width(results);
+    let mut lines: Vec<Line> = results
+        .iter()
+        .enumerate()
+        .map(|(i, e)| session_line(e, i == sel, e.name == current, nw))
+        .collect();
     if results.is_empty() {
-        lines.push(Line::styled(
-            "   (no match — Enter creates this session)",
-            Style::default().fg(Color::DarkGray),
-        ));
-    }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(ACCENT))
-        .title(" Search sessions (↑/↓, Enter, Esc) ");
-    let inner = block.inner(rows[0]);
-    f.render_widget(block, rows[0]);
-    let top = scroll_to(sel, inner.height);
-    f.render_widget(Paragraph::new(lines).scroll((top, 0)), inner);
-
-    if let Some(msg) = error {
-        f.render_widget(Paragraph::new(error_line(msg)), rows[1]);
-        return;
+        let msg = if query.trim().is_empty() {
+            "  no sessions yet — type a name".to_string()
+        } else {
+            format!("  no match — Enter creates '{}'", session::sanitize(query))
+        };
+        lines.push(Line::styled(msg, MUTED));
     }
 
-    let bar = Line::from(vec![
-        Span::styled(" search ", Style::default().fg(Color::Black).bg(ACCENT)),
-        Span::raw(" "),
-        Span::styled(query.to_string(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-        Span::styled(" ", Style::default().fg(FIELD_BG).bg(Color::White)),
+    // + input row and its spacer.
+    let area = popup_area(f.area(), lines.len() + 2);
+    f.render_widget(Clear, area);
+    let block = popup_block(" find session ");
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let [input, _, list, _, hint] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+
+    let field = Line::from(vec![
+        Span::styled("/ ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        Span::styled(query.to_string(), Style::new().add_modifier(Modifier::BOLD)),
     ]);
-    f.render_widget(Paragraph::new(bar).style(Style::default().bg(FIELD_BG)), rows[1]);
+    let x = field.width() as u16;
+    f.render_widget(Paragraph::new(field), input);
+    if x < input.width {
+        f.set_cursor_position(Position::new(input.x + x, input.y));
+    }
+
+    let top = scroll_to(sel, list.height);
+    f.render_widget(Paragraph::new(lines).scroll((top, 0)), list);
+    f.render_widget(
+        Paragraph::new(hint_line(error, "type to filter · ↑↓ move · Enter open · Esc close")),
+        hint,
+    );
 }
 
 #[cfg(test)]

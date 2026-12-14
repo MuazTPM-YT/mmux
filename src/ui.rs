@@ -3,10 +3,10 @@
 //! cell-for-cell, edge to edge with no frames), a status bar that appears only
 //! while renaming or scrolling, and the `Alt+h` keybinding popup.
 
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::{Alignment, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph};
 use ratatui::Frame;
 
 use crate::app::Mode;
@@ -61,33 +61,93 @@ pub fn centered(area: Rect, w: u16, h: u16) -> Rect {
     }
 }
 
+/// Accent for mmux's own chrome. Only the terminal's 16 palette colours are
+/// used, so the bars and popups follow whatever theme the user runs.
+pub const ACCENT: Color = Color::Cyan;
+/// Secondary text: hints, separators, inactive tab numbers.
+pub const MUTED: Style = Style::new().fg(Color::DarkGray);
+
+/// Session badge, then the spaces, then the focused pane's title on the right.
+/// Too many spaces to fit? The strip slides so the active one stays visible.
 fn draw_tabs(f: &mut Frame, mgr: &Manager, session: &str, area: Rect) {
-    let mut spans = vec![
-        Span::styled(
-            " mmux ",
-            Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD),
-        ),
-        // Current session name — a persistent "you are here" indicator.
-        Span::styled(
-            format!(" ◆ {session} "),
-            Style::default().fg(Color::Black).bg(Color::Magenta).add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" "),
-    ];
-    for (i, space) in mgr.spaces.iter().enumerate() {
-        let label = format!(" {}:{} ", i + 1, space.name);
-        let style = if i == mgr.active {
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::White)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::Gray)
-        };
-        spans.push(Span::styled(label, style));
+    let badge = Span::styled(
+        format!(" {session} "),
+        Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD),
+    );
+    let tabs: Vec<Vec<Span>> = mgr
+        .spaces
+        .iter()
+        .enumerate()
+        .map(|(i, space)| {
+            if i == mgr.active {
+                let on = Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);
+                vec![Span::styled(format!(" {} {} ", i + 1, space.name), on)]
+            } else {
+                vec![
+                    Span::styled(format!(" {}", i + 1), MUTED),
+                    Span::raw(format!(" {} ", space.name)),
+                ]
+            }
+        })
+        .collect();
+
+    let width = |spans: &[Span]| spans.iter().map(Span::width).sum::<usize>();
+    let more = Span::styled("… ", MUTED);
+    let room = (area.width as usize).saturating_sub(badge.width() + 1 + more.width());
+    let widths: Vec<usize> = tabs.iter().map(|t| width(t)).collect();
+    let first = first_visible_tab(&widths, mgr.active, room);
+
+    let mut line = vec![badge, Span::raw(" ")];
+    if first > 0 {
+        line.push(more);
     }
-    let bar = Paragraph::new(Line::from(spans)).style(Style::default().bg(Color::Black));
-    f.render_widget(bar, area);
+    line.extend(tabs.into_iter().skip(first).flatten());
+    let used = width(&line);
+    f.render_widget(Paragraph::new(Line::from(line)), area);
+
+    // What the focused program calls itself (OSC 0/2), when there is room.
+    let title = mgr
+        .focused_id()
+        .and_then(|id| mgr.panes.get(&id))
+        .and_then(|p| p.screen.title.as_deref())
+        .unwrap_or("");
+    let free = (area.width as usize).saturating_sub(used + 2);
+    if !title.is_empty() && free >= 8 {
+        let rect = Rect { x: area.right() - free as u16, width: free as u16, ..area };
+        let text = Line::styled(format!("{} ", truncate(title, free - 1)), MUTED);
+        f.render_widget(Paragraph::new(text).right_aligned(), rect);
+    }
+}
+
+/// First tab to draw so that tab `active` ends inside `room` columns.
+fn first_visible_tab(widths: &[usize], active: usize, room: usize) -> usize {
+    let active = active.min(widths.len().saturating_sub(1));
+    let mut first = 0;
+    while first < active && widths[first..=active].iter().sum::<usize>() > room {
+        first += 1;
+    }
+    first
+}
+
+/// At most `max` columns of `s`, with an ellipsis when cut. Control
+/// characters are dropped: the text comes from programs, and a stray C1 code
+/// would be sent to the real terminal as part of the frame.
+pub fn truncate(s: &str, max: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    let mut out = String::new();
+    let mut w = 0;
+    let mut chars = s.chars().filter(|c| !c.is_control()).peekable();
+    while let Some(c) = chars.next() {
+        let cw = c.width().unwrap_or(0);
+        let reserve = if chars.peek().is_some() { 1 } else { 0 };
+        if w + cw + reserve > max {
+            out.push('…');
+            break;
+        }
+        out.push(c);
+        w += cw;
+    }
+    out
 }
 
 /// Draw the active space's panes; returns where the focused pane's cursor is.
@@ -197,33 +257,32 @@ fn blit_screen(f: &mut Frame, screen: &crate::screen::Screen, inner: Rect) {
 /// the keys on demand. The second value is the column for a text cursor, when
 /// the bar is an input field.
 fn status_bar(mgr: &Manager, mode: &Mode) -> Option<(Paragraph<'static>, Option<u16>)> {
+    let pill = |text: String, bg: Color| {
+        Span::styled(text, Style::new().fg(Color::Black).bg(bg).add_modifier(Modifier::BOLD))
+    };
     let scroll = |hint: &'static str| {
         let (at, total) = scroll_position(mgr);
-        let bar = Paragraph::new(Line::from(vec![
-            Span::styled(
-                format!(" SCROLL {at}/{total} "),
-                Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(hint, Style::default().fg(Color::Yellow)),
-        ]));
-        (bar, None)
+        let line = Line::from(vec![
+            pill(format!(" SCROLL {at}/{total} "), Color::Yellow),
+            Span::styled(format!("  {hint}"), MUTED),
+        ]);
+        (Paragraph::new(line), None)
     };
     match mode {
         Mode::Rename(buf) => {
             // The real cursor sits after the text, like any other input.
-            let bar = Style::default().fg(Color::White).bg(Color::Rgb(30, 32, 40));
             let line = Line::from(vec![
-                Span::styled(" rename space ", Style::default().fg(Color::Black).bg(Color::Cyan)),
+                pill(" RENAME SPACE ".into(), ACCENT),
                 Span::raw(" "),
-                Span::styled(buf.clone(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+                Span::styled(buf.clone(), Style::new().add_modifier(Modifier::BOLD)),
             ]);
             let at = line.width() as u16;
-            Some((Paragraph::new(line).style(bar), Some(at)))
+            Some((Paragraph::new(line), Some(at)))
         }
-        Mode::Scroll => Some(scroll("  w/s line · PgUp/PgDn page · g top · G live · Esc exit ")),
+        Mode::Scroll => Some(scroll("w/s line · PgUp/PgDn page · g top · G live · Esc exit")),
         // Scrolled back with the wheel: say so, since the view is history.
         Mode::Normal | Mode::Help if scroll_position(mgr).0 > 0 => {
-            Some(scroll("  wheel or Alt+PgUp to move · type to return to live "))
+            Some(scroll("wheel or Alt+PgUp to move · type to return to live"))
         }
         Mode::Normal | Mode::Help => None,
     }
@@ -251,35 +310,47 @@ const HELP: &[(&str, &str)] = &[
 ];
 
 fn draw_help(f: &mut Frame, area: Rect) {
-    let key = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
-    let head = Style::default().fg(Color::White).add_modifier(Modifier::BOLD);
-    let mut lines: Vec<Line> = HELP
-        .iter()
-        .map(|&(k, what)| {
-            if k.is_empty() {
-                Line::styled(format!(" {what}"), head)
-            } else {
-                Line::from(vec![
-                    Span::styled(format!("   {k:<13}"), key),
-                    Span::raw(what),
-                ])
+    let key = Style::new().fg(ACCENT).add_modifier(Modifier::BOLD);
+    let head = Style::new().add_modifier(Modifier::BOLD);
+    let mut lines: Vec<Line> = Vec::new();
+    for &(k, what) in HELP {
+        if k.is_empty() {
+            if !lines.is_empty() {
+                lines.push(Line::raw(""));
             }
-        })
-        .collect();
-    lines.push(Line::raw(""));
-    lines.push(Line::styled(" any key closes", Style::default().fg(Color::DarkGray)));
+            lines.push(Line::styled(what, head));
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {k:<13} "), key),
+                Span::raw(what),
+            ]));
+        }
+    }
+    // Short screen: drop the spacer lines before anything gets cut off.
+    if lines.len() + 2 > area.height as usize {
+        lines.retain(|l| l.width() > 0);
+    }
 
-    // 2 for the frame; 56 fits the longest line with a margin.
-    let popup = centered(area, 56, lines.len() as u16 + 2);
-    if popup.width == 0 || popup.height == 0 {
+    // Borders (2) + padding (2) around the widest line.
+    let w = lines.iter().map(Line::width).max().unwrap_or(0) as u16 + 4;
+    let popup = centered(area, w, lines.len() as u16 + 2);
+    if popup.width < 3 || popup.height < 3 {
         return;
     }
     f.render_widget(Clear, popup);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::DarkGray))
-        .title(Span::styled(" keys ", head));
+    let block = popup_block(" keys ")
+        .title_bottom(Line::styled(" any key closes ", MUTED).centered());
     f.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+/// The frame every mmux popup uses: rounded, muted, a bold centred title.
+pub fn popup_block(title: &str) -> Block<'_> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(MUTED)
+        .title(Span::styled(title, Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)))
+        .title_alignment(Alignment::Center)
+        .padding(Padding::horizontal(1))
 }
 
 /// How far the focused pane is scrolled back, and how much history it has.
@@ -288,4 +359,30 @@ fn scroll_position(mgr: &Manager) -> (usize, usize) {
         .and_then(|id| mgr.panes.get(&id))
         .map(|p| (p.screen.view_offset, p.screen.scrollback_len()))
         .unwrap_or((0, 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_tab_always_fits() {
+        let w = [10, 10, 10, 10, 10];
+        assert_eq!(first_visible_tab(&w, 0, 25), 0);
+        assert_eq!(first_visible_tab(&w, 1, 25), 0);
+        assert_eq!(first_visible_tab(&w, 4, 25), 3);
+        // Even when one tab alone is too wide, never skip past the active one.
+        assert_eq!(first_visible_tab(&w, 2, 5), 2);
+        assert_eq!(first_visible_tab(&[], 0, 5), 0);
+    }
+
+    #[test]
+    fn truncate_fits_and_strips_controls() {
+        assert_eq!(truncate("vim", 8), "vim");
+        assert_eq!(truncate("abcdefghij", 5), "abcd…");
+        assert_eq!(truncate("12345", 5), "12345");
+        assert_eq!(truncate("a\u{9b}b\x07c", 8), "abc");
+        // A wide glyph never overshoots the limit.
+        assert_eq!(truncate("日本語です", 5), "日本…");
+    }
 }

@@ -244,11 +244,25 @@ fn filter(query: &str) -> Vec<SessionInfo> {
 const ACCENT: Color = Color::Cyan;
 const FIELD_BG: Color = Color::Rgb(38, 40, 52);
 
-pub fn render(f: &mut Frame, ov: &Overlay, current: &str) {
+/// Draw the overlay. `error`, when set, replaces the hint line.
+pub fn render(f: &mut Frame, ov: &Overlay, current: &str, error: Option<&str>) {
     match ov {
-        Overlay::List { entries, sel, editing } => render_list(f, entries, *sel, current, editing),
-        Overlay::Search { query, results, sel } => render_search(f, query, results, *sel, current),
+        Overlay::List { entries, sel, editing } => {
+            render_list(f, entries, *sel, current, editing, error)
+        }
+        Overlay::Search { query, results, sel } => {
+            render_search(f, query, results, *sel, current, error)
+        }
     }
+}
+
+/// First line to show so that line `focus` is inside a view `height` tall.
+fn scroll_to(focus: usize, height: u16) -> u16 {
+    (focus + 1).saturating_sub(height as usize).min(u16::MAX as usize) as u16
+}
+
+fn error_line(msg: &str) -> Line<'static> {
+    Line::styled(format!(" {msg}"), Style::default().fg(Color::Red))
 }
 
 fn glyph_of(active: bool) -> (&'static str, Color) {
@@ -294,7 +308,14 @@ fn edit_line(glyph: &str, gcol: Color, input: &str) -> Line<'static> {
     ])
 }
 
-fn render_list(f: &mut Frame, entries: &[SessionInfo], sel: usize, current: &str, editing: &Option<Edit>) {
+fn render_list(
+    f: &mut Frame,
+    entries: &[SessionInfo],
+    sel: usize,
+    current: &str,
+    editing: &Option<Edit>,
+    error: Option<&str>,
+) {
     let full = f.area();
     let w = (full.width * 2 / 3).clamp(56, full.width.saturating_sub(4).max(56));
     let extra = if matches!(editing, Some(e) if e.target.is_none()) { 1 } else { 0 };
@@ -340,8 +361,15 @@ fn render_list(f: &mut Frame, entries: &[SessionInfo], sel: usize, current: &str
             lines.push(edit_line("+", ACCENT, &e.input));
         }
     }
-    f.render_widget(Paragraph::new(lines), rows[0]);
+    // Line 0 is a spacer; the new-session row comes after every entry.
+    let focus = if extra == 1 { entries.len() + 1 } else { sel + 1 };
+    let top = scroll_to(focus, rows[0].height);
+    f.render_widget(Paragraph::new(lines).scroll((top, 0)), rows[0]);
 
+    if let Some(msg) = error {
+        f.render_widget(Paragraph::new(error_line(msg)), rows[1]);
+        return;
+    }
     let hint = if editing.is_some() {
         " type a name · Enter save · Esc cancel"
     } else {
@@ -353,7 +381,14 @@ fn render_list(f: &mut Frame, entries: &[SessionInfo], sel: usize, current: &str
     );
 }
 
-fn render_search(f: &mut Frame, query: &str, results: &[SessionInfo], sel: usize, current: &str) {
+fn render_search(
+    f: &mut Frame,
+    query: &str,
+    results: &[SessionInfo],
+    sel: usize,
+    current: &str,
+    error: Option<&str>,
+) {
     let area = f.area();
     f.render_widget(Clear, area);
     let rows = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(area);
@@ -374,7 +409,13 @@ fn render_search(f: &mut Frame, query: &str, results: &[SessionInfo], sel: usize
         .title(" Search sessions (↑/↓, Enter, Esc) ");
     let inner = block.inner(rows[0]);
     f.render_widget(block, rows[0]);
-    f.render_widget(Paragraph::new(lines), inner);
+    let top = scroll_to(sel, inner.height);
+    f.render_widget(Paragraph::new(lines).scroll((top, 0)), inner);
+
+    if let Some(msg) = error {
+        f.render_widget(Paragraph::new(error_line(msg)), rows[1]);
+        return;
+    }
 
     let bar = Line::from(vec![
         Span::styled(" search ", Style::default().fg(Color::Black).bg(ACCENT)),
@@ -383,4 +424,43 @@ fn render_search(f: &mut Frame, query: &str, results: &[SessionInfo], sel: usize
         Span::styled(" ", Style::default().fg(FIELD_BG).bg(Color::White)),
     ]);
     f.render_widget(Paragraph::new(bar).style(Style::default().bg(FIELD_BG)), rows[1]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    fn sessions(n: usize) -> Vec<SessionInfo> {
+        (0..n)
+            .map(|i| SessionInfo { name: format!("sess{i:02}"), spaces: vec![], active: false })
+            .collect()
+    }
+
+    fn screen_text(term: &Terminal<TestBackend>) -> String {
+        term.backend().buffer().content().iter().map(|c| c.symbol()).collect()
+    }
+
+    /// More sessions than fit: the selected one must still be on screen.
+    #[test]
+    fn long_lists_scroll_to_the_selection() {
+        let mut term = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        let entries = sessions(40);
+        let ov = Overlay::List { entries: entries.clone(), sel: 39, editing: None };
+        term.draw(|f| render(f, &ov, "x", None)).unwrap();
+        assert!(screen_text(&term).contains("sess39"));
+
+        let ov = Overlay::Search { query: String::new(), results: entries, sel: 39 };
+        term.draw(|f| render(f, &ov, "x", None)).unwrap();
+        assert!(screen_text(&term).contains("sess39"));
+    }
+
+    #[test]
+    fn errors_are_shown() {
+        let mut term = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        let ov = Overlay::List { entries: sessions(2), sel: 0, editing: None };
+        term.draw(|f| render(f, &ov, "x", Some("boom"))).unwrap();
+        assert!(screen_text(&term).contains("boom"));
+    }
 }
